@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>Pixel Gridiron Save Rescue</title>
+  <style>
+    body {
+      margin: 0;
+      background: #101c30;
+      color: #f4f7ff;
+      font: 1.1rem/1.5 system-ui, sans-serif;
+    }
+    main { max-width: 38rem; margin: 8vh auto; padding: 1.25rem; }
+    h1 { color: #ffd44b; line-height: 1.15; }
+    button, a {
+      display: inline-block;
+      padding: .85rem 1.2rem;
+      border: 0;
+      border-radius: .4rem;
+      background: #ffd44b;
+      color: #101c30;
+      font: bold 1rem system-ui, sans-serif;
+      cursor: pointer;
+    }
+    button:disabled { opacity: .6; cursor: wait; }
+    [hidden] { display: none; }
+    #status { overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Pixel Gridiron Save Rescue</h1>
+    <p>Open this page in the browser and profile you used to play. Close any other old game tabs first.</p>
+    <p>Your backup stays on this device. It can include your account name, email and player ID. Keep it private.</p>
+    <button id="scan" type="button">Find my saves</button>
+    <p id="status" role="status"></p>
+    <a id="download" hidden download="pixel-gridiron-backup.json">Download backup</a>
+    <p>In the new game, open Save Slots and choose Import old backup. Sign in separately to recover cloud saves.</p>
+  </main>
+  <script>
+    'use strict';
+
+    const scan = document.getElementById('scan');
+    const status = document.getElementById('status');
+    const download = document.getElementById('download');
+    const oldOrigin = 'https://spicybeans15.github.io';
+    const slot = /^pixelGridiron\.(franchise|college|career|coach)\.v1(?:\.s(?:[2-9]|10))?(?:\.bak)?$/;
+    const local = /^(?:pixelGridiron\.(?:ach|career|daily|collegeAch|customPlays|looks|modeSlots|music|pnSeen|replay|scen|settings|slots|coach\.slots|x125|x16(?:classic|cup|teams)?|x17day|x186|x19ret|x202|x221|x25posted|x25titles|x26|x27|x352|x45|x5drill|x5kick|x68h2h|x69(?:local)?|x72last)|pg_(?:flook|x160team|x370quiz|x70album|x85team|x87result(?:_(?:home|away))?)|pg-x377)$/;
+    const secret = /^(?:password|passwd|pwd|pw|access[_-]?token|refresh[_-]?token|session[_-]?token|id[_-]?token|token|authorization|session|x17sess)$/i;
+
+    function clean(key, value) {
+      if (secret.test(key)) return undefined;
+      if (value instanceof Int16Array) return Array.from(value);
+      return value;
+    }
+
+    function safeText(value) {
+      if (typeof value !== 'string') throw new Error('Unexpected save format.');
+      if (value.startsWith('gz:')) return value;
+      try {
+        const parsed = JSON.parse(value);
+        const cleaned = JSON.stringify(parsed, clean);
+        return cleaned === JSON.stringify(parsed) ? value : cleaned;
+      } catch {
+        return value;
+      }
+    }
+
+    function accountInfo() {
+      const raw = localStorage.getItem('pixelGridiron.x17sess');
+      if (!raw) return null;
+      try {
+        const session = JSON.parse(raw);
+        const info = {};
+        for (const key of ['id', 'name', 'email']) {
+          if (typeof session?.[key] === 'string') info[key] = session[key];
+        }
+        return Object.keys(info).length ? info : null;
+      } catch {
+        return null;
+      }
+    }
+
+    async function readStore(name, store, visit) {
+      if (typeof indexedDB.databases === 'function') {
+        const databases = await indexedDB.databases();
+        if (!databases.some(db => db.name === name)) return;
+      }
+      await new Promise((resolve, reject) => {
+        const open = indexedDB.open(name);
+        let missing = false;
+        let failure;
+        open.onupgradeneeded = () => {
+          // Opening an absent database starts creation. Roll it back immediately.
+          missing = true;
+          open.transaction.abort();
+        };
+        open.onerror = () => {
+          if (missing && open.error?.name === 'AbortError') resolve();
+          else reject(open.error);
+        };
+        open.onblocked = () => reject(new Error('Close other game tabs and try again.'));
+        open.onsuccess = () => {
+          const db = open.result;
+          try {
+            const tx = db.transaction(store, 'readonly');
+            tx.oncomplete = () => { db.close(); resolve(); };
+            tx.onabort = () => { db.close(); reject(failure || tx.error); };
+            const request = tx.objectStore(store).openCursor();
+            request.onsuccess = () => {
+              const cursor = request.result;
+              if (!cursor) return;
+              try {
+                visit(cursor.key, cursor.value);
+                cursor.continue();
+              } catch (error) {
+                failure = error;
+                tx.abort();
+              }
+            };
+          } catch (error) {
+            db.close();
+            reject(error);
+          }
+        };
+      });
+    }
+
+    async function collect() {
+      if (location.origin !== oldOrigin) {
+        throw new Error('Open this page on spicybeans15.github.io to access the old saves.');
+      }
+      const entries = new Map();
+      const reels = [];
+      const account = accountInfo();
+      await readStore('pixelGridiron', 'saves', (key, value) => {
+        if (typeof key === 'string' && slot.test(key)) entries.set(key, safeText(value));
+      });
+      await readStore('pixelGridiron.seasonReels.v1', 'reels', (key, value) => {
+        if (Number.isInteger(key) && key >= 1 && key <= 10) {
+          reels.push([key, JSON.parse(JSON.stringify(value, clean))]);
+        }
+      });
+      // league.js treats a surviving localStorage copy as newer than IndexedDB.
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (!slot.test(key) && !local.test(key)) continue;
+        const value = localStorage.getItem(key);
+        if (value !== null) entries.set(key, safeText(value));
+      }
+      return {
+        format: 'Pixel Gridiron rescue 1',
+        created: new Date().toISOString(),
+        account,
+        entries: [...entries],
+        reels
+      };
+    }
+
+    scan.addEventListener('click', async () => {
+      scan.disabled = true;
+      download.hidden = true;
+      if (download.hasAttribute('href')) {
+        URL.revokeObjectURL(download.href);
+        download.removeAttribute('href');
+      }
+      status.textContent = 'Checking this browser for saves…';
+      try {
+        const backup = await collect();
+        const saves = backup.entries.filter(([key]) => slot.test(key)).length;
+        const other = backup.entries.length - saves;
+        if (!backup.entries.length && !backup.reels.length && !backup.account) {
+          status.textContent = 'No Pixel Gridiron data found. Try the browser profile you used to play.';
+          return;
+        }
+        const blob = new Blob([JSON.stringify(backup)], { type: 'application/json' });
+        download.href = URL.createObjectURL(blob);
+        download.hidden = false;
+        status.textContent = `${saves} saves and slot backups, ${other} settings and progress records, ` +
+          `${backup.reels.length} season reels${backup.account ? ', and account details' : ''}.`;
+      } catch (error) {
+        status.textContent = `Could not finish reading your saves. ${error?.message || 'Check browser storage access.'}`;
+      } finally {
+        scan.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>
